@@ -1,0 +1,109 @@
+name: Build Vexatune Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter 3.24.5
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          channel: stable
+          cache: true
+
+      - name: Read version from pubspec.yaml
+        id: version
+        run: |
+          APP_VER=$(grep '^version:' pubspec.yaml | sed 's/version: //' | cut -d'+' -f1 | tr -d ' \r')
+          echo "name=${APP_VER}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=Vexatune-v${APP_VER}.apk" >> "$GITHUB_OUTPUT"
+          echo "Detected version: v${APP_VER}"
+
+      - name: Generate matching Android Gradle wrapper (keeping custom Vexatune files)
+        run: |
+          mkdir -p /tmp/vexatune_backup/kotlin /tmp/vexatune_backup/res
+          cp -f android/app/src/main/AndroidManifest.xml /tmp/vexatune_backup/AndroidManifest.xml
+          cp -rf android/app/src/main/kotlin/* /tmp/vexatune_backup/kotlin/
+          cp -rf android/app/src/main/res/* /tmp/vexatune_backup/res/
+          cp -f android/app/build.gradle /tmp/vexatune_backup/app_build.gradle
+          flutter create . --org com.vexatune --project-name vexatune_music_player --platforms=android
+          cp -f /tmp/vexatune_backup/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          mkdir -p android/app/src/main/kotlin android/app/src/main/res
+          cp -rf /tmp/vexatune_backup/kotlin/* android/app/src/main/kotlin/
+          cp -rf /tmp/vexatune_backup/res/* android/app/src/main/res/
+          cp -f /tmp/vexatune_backup/app_build.gradle android/app/build.gradle
+
+      - name: Configure Android release signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > android/app/vexatune-release.jks
+            {
+              printf 'storePassword=%s\n' "$KEYSTORE_PASSWORD"
+              printf 'keyPassword=%s\n' "$KEY_PASSWORD"
+              printf 'keyAlias=%s\n' "$KEY_ALIAS"
+              printf 'storeFile=%s\n' "vexatune-release.jks"
+            } > android/key.properties
+            echo "Release signing configured."
+          else
+            echo "::warning::Release signing secrets missing; falling back to debug signing."
+          fi
+
+      - name: Install Dart & Flutter dependencies
+        run: flutter pub get
+
+      - name: Build Android Release APK (arm64-v8a)
+        run: flutter build apk --release --target-platform android-arm64
+
+      - name: Rename APK
+        run: |
+          cp -f build/app/outputs/flutter-apk/app-release.apk "build/app/outputs/flutter-apk/${{ steps.version.outputs.apk_name }}"
+          ls -lh "build/app/outputs/flutter-apk/${{ steps.version.outputs.apk_name }}"
+
+      - name: Clean up signing files
+        if: always()
+        run: rm -f android/app/vexatune-release.jks android/key.properties
+
+      - name: Upload Vexatune APK artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: Vexatune-v${{ steps.version.outputs.name }}-APK
+          path: build/app/outputs/flutter-apk/${{ steps.version.outputs.apk_name }}
+          retention-days: 30
+
+      - name: Publish direct APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v${{ steps.version.outputs.name }}"
+          APK="build/app/outputs/flutter-apk/${{ steps.version.outputs.apk_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+          else
+            gh release create "$TAG" "$APK" \
+              --title "Vexatune $TAG" \
+              --notes "Direct arm64-v8a APK build ($TAG). Download the .apk file below directly—no zip extraction needed."
+          fi
